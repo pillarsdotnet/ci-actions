@@ -1,0 +1,131 @@
+name: "Mint a GitHub push token"
+description: >-
+  Ask OpenBao for a short-lived GitHub App installation token, falling back to
+  a long-lived secret while the OpenBao side is still being built.
+
+# WHY THIS EXISTS. MIRROR_TOKEN expires 2027-03-10 and every mirror stops
+# pushing that day. A credential expires where it was issued, so moving its
+# bytes into OpenBao changes nothing by itself: what removes the date is a
+# GitHub App whose installation tokens are minted per run. This action is the
+# seam that makes that swap a one-file change instead of a thirty-file one.
+#
+# THE OPENBAO SIDE DOES NOT EXIST YET. Until it does, every call falls back to
+# the secret and says so, so adding this to a workflow changes nothing it does
+# today. Watch the "source" output: when every mirror reports "openbao", the
+# secret can go.
+
+inputs:
+  fallback-token:
+    description: >-
+      The long-lived secret to use while OpenBao cannot answer. Pass
+      secrets.MIRROR_TOKEN. Remove once every mirror reports source=openbao.
+    required: false
+    default: ""
+  bao-addr:
+    description: "OpenBao address. Empty disables the OpenBao path entirely."
+    required: false
+    default: ""
+  bao-role:
+    description: "The jwt auth role this job logs in as."
+    required: false
+    default: "mirror"
+  permission-set:
+    description: >-
+      Named permission set to read under github/token/. The set fixes the
+      installation and the permissions server-side, so a workflow cannot ask
+      for more than policy allows.
+    required: false
+    default: "mirror"
+  audience:
+    description: "Audience claim to request in the Actions id token."
+    required: false
+    default: "openbao"
+
+outputs:
+  token:
+    description: "A token that may push to this repository's GitHub mirror."
+    value: "${{ steps.mint.outputs.token }}"
+  source:
+    description: >-
+      openbao or fallback. The migration is done when no mirror reports
+      fallback.
+    value: "${{ steps.mint.outputs.source }}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: "Mint"
+      id: "mint"
+      shell: "bash"
+      env:
+        INPUT_FALLBACK_TOKEN: "${{ inputs.fallback-token }}"
+        INPUT_BAO_ADDR: "${{ inputs.bao-addr }}"
+        INPUT_BAO_ROLE: "${{ inputs.bao-role }}"
+        INPUT_PERMISSION_SET: "${{ inputs.permission-set }}"
+        INPUT_AUDIENCE: "${{ inputs.audience }}"
+      run: |
+        set -euo pipefail
+
+        # No jq. The runner's default image for "docker" is the Node image,
+        # which carries curl and no jq, and installing one would add an apt
+        # fetch to every mirror run. These three responses are fixed-shape
+        # single-string fields, so a scoped grep reads them safely.
+        field() {
+          grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" \
+            | head -1 | sed -E "s/.*:[[:space:]]*\"([^\"]+)\"/\1/"
+        }
+
+        use_fallback() {
+          if [ -z "${INPUT_FALLBACK_TOKEN}" ]; then
+            echo "::error::no token: OpenBao did not answer ($1) and no fallback was given"
+            exit 1
+          fi
+          echo "::add-mask::${INPUT_FALLBACK_TOKEN}"
+          echo "token=${INPUT_FALLBACK_TOKEN}" >> "$GITHUB_OUTPUT"
+          echo "source=fallback" >> "$GITHUB_OUTPUT"
+          echo "credential: the long-lived secret, because $1"
+          exit 0
+        }
+
+        if [ -z "${INPUT_BAO_ADDR}" ]; then
+          use_fallback "no OpenBao address is configured"
+        fi
+
+        # The id token is what makes this work without a bootstrap secret: the
+        # forge signs a claim about THIS run and OpenBao's jwt auth verifies it.
+        # Needs enable-openid-connect on the job; without it these are unset.
+        id_url="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+        id_bearer="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+        if [ -z "$id_url" ] || [ -z "$id_bearer" ]; then
+          use_fallback "this job has no id token (enable-openid-connect is not set)"
+        fi
+
+        id_token="$(curl -sS --max-time 30 \
+          -H "Authorization: Bearer ${id_bearer}" \
+          "${id_url}&audience=${INPUT_AUDIENCE}" | field value)" || true
+        if [ -z "$id_token" ]; then
+          use_fallback "the forge refused an id token"
+        fi
+        echo "::add-mask::${id_token}"
+
+        login="$(curl -sS --max-time 30 -X POST \
+          --data "{\"role\":\"${INPUT_BAO_ROLE}\",\"jwt\":\"${id_token}\"}" \
+          "${INPUT_BAO_ADDR}/v1/auth/jwt/login" || true)"
+        bao_token="$(printf '%s' "$login" | field client_token)" || true
+        if [ -z "$bao_token" ]; then
+          use_fallback "OpenBao refused the id token at auth/jwt/login"
+        fi
+        echo "::add-mask::${bao_token}"
+
+        ghs="$(curl -sS --max-time 30 \
+          -H "X-Vault-Token: ${bao_token}" \
+          "${INPUT_BAO_ADDR}/v1/github/token/${INPUT_PERMISSION_SET}" \
+          | field token)" || true
+        if [ -z "$ghs" ]; then
+          use_fallback "OpenBao held no token at github/token/${INPUT_PERMISSION_SET}"
+        fi
+
+        echo "::add-mask::${ghs}"
+        echo "token=${ghs}" >> "$GITHUB_OUTPUT"
+        echo "source=openbao" >> "$GITHUB_OUTPUT"
+        echo "credential: minted by OpenBao, expires with this run"
