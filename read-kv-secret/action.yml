@@ -69,6 +69,22 @@ runs:
 
         die() { echo "::error::$1"; exit 1; }
 
+        # WHAT THE TOKEN ACTUALLY CLAIMED, printed when a login is refused.
+        # OpenBao answers a claim mismatch with "error" and nothing else, and
+        # its audit log hashes both the claims and the reason, so without
+        # this a refusal says only that something did not match. The claims
+        # name a repository, a ref and a workflow file; none is a secret.
+        show_claims() {
+          pl="$(printf '%s' "$1" | cut -d. -f2)"
+          case $(( ${#pl} % 4 )) in
+            2) pl="$pl==" ;;
+            3) pl="$pl=" ;;
+          esac
+          printf '%s' "$pl" | tr '_-' '/+' | base64 -d 2>/dev/null \
+            | grep -oE '"(sub|workflow_ref|aud|iss)"[^,}]*' \
+            | sed 's/^/  claim /' || true
+        }
+
         [ -n "${INPUT_BAO_ADDR}" ] || die "no OpenBao address is configured"
 
         # Needs enable-openid-connect on the job; without it these are unset.
@@ -90,6 +106,8 @@ runs:
         bao_token="$(printf '%s' "$login" | field client_token)" || true
         if [ -z "$bao_token" ]; then
           r="${INPUT_BAO_ROLE}"
+          echo "the token presented these claims:"
+          show_claims "$id_token"
           die "OpenBao refused the id token at auth/jwt/login as $r"
         fi
         echo "::add-mask::${bao_token}"
