@@ -1,0 +1,109 @@
+name: "Read a secret from OpenBao"
+description: >-
+  Exchange this run's OIDC token for a short-lived OpenBao token and read one
+  field of one KV v2 secret with it. The job holds no long-lived credential:
+  the forge signs a claim about THIS run, OpenBao decides whether to answer,
+  and the token it issues expires in minutes.
+
+  NO FALLBACK INPUT, deliberately, unlike mint-github-token next door. That
+  action has one because it replaced a secret that already existed. This one
+  never had a secret to fall back to, and adding the option would invite
+  exactly the long-lived value it exists to avoid.
+
+inputs:
+  bao-addr:
+    description: >-
+      The OpenBao API address. Pass a variable rather than a literal: an
+      internal address written into a workflow is published with the
+      repository. Unset, this action fails rather than guessing.
+    required: false
+    default: ""
+  bao-role:
+    description: "The auth/jwt role to log in as."
+    required: true
+  kv-mount:
+    description: "The KV v2 mount the secret lives on."
+    required: false
+    default: "estate"
+  kv-path:
+    description: "The secret's path within the mount."
+    required: true
+  field:
+    description: "Which field of that secret to return."
+    required: true
+  audience:
+    description: >-
+      The audience the id token is requested with. Must match the role's
+      bound_audiences, or the login is refused with no useful message.
+    required: false
+    default: "openbao"
+
+outputs:
+  value:
+    description: "The field's value, masked in the log."
+    value: "${{ steps.read.outputs.value }}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: "Read"
+      id: "read"
+      shell: "bash"
+      env:
+        INPUT_AUDIENCE: "${{ inputs.audience }}"
+        INPUT_BAO_ADDR: "${{ inputs.bao-addr }}"
+        INPUT_BAO_ROLE: "${{ inputs.bao-role }}"
+        INPUT_FIELD: "${{ inputs.field }}"
+        INPUT_KV_MOUNT: "${{ inputs.kv-mount }}"
+        INPUT_KV_PATH: "${{ inputs.kv-path }}"
+      run: |
+        set -euo pipefail
+
+        # No jq, for the reason mint-github-token gives: the default image
+        # carries curl and not jq, and these are fixed-shape single-string
+        # fields a scoped grep reads safely.
+        field() {
+          grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" \
+            | head -1 | sed -E "s/.*:[[:space:]]*\"([^\"]+)\"/\1/"
+        }
+
+        die() { echo "::error::$1"; exit 1; }
+
+        [ -n "${INPUT_BAO_ADDR}" ] || die "no OpenBao address is configured"
+
+        # Needs enable-openid-connect on the job; without it these are unset.
+        id_url="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+        id_bearer="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+        if [ -z "$id_url" ] || [ -z "$id_bearer" ]; then
+          die "this job has no id token (enable-openid-connect is not set)"
+        fi
+
+        id_token="$(curl -sS --max-time 30 \
+          -H "Authorization: Bearer ${id_bearer}" \
+          "${id_url}&audience=${INPUT_AUDIENCE}" | field value)" || true
+        [ -n "$id_token" ] || die "the forge refused an id token"
+        echo "::add-mask::${id_token}"
+
+        login="$(curl -sS --max-time 30 -X POST \
+          --data "{\"role\":\"${INPUT_BAO_ROLE}\",\"jwt\":\"${id_token}\"}" \
+          "${INPUT_BAO_ADDR}/v1/auth/jwt/login" || true)"
+        bao_token="$(printf '%s' "$login" | field client_token)" || true
+        if [ -z "$bao_token" ]; then
+          r="${INPUT_BAO_ROLE}"
+          die "OpenBao refused the id token at auth/jwt/login as $r"
+        fi
+        echo "::add-mask::${bao_token}"
+
+        # data/ in the path because this is KV v2, where the secret sits
+        # under a data/ prefix and the bare path returns nothing useful.
+        value="$(curl -sS --max-time 30 \
+          -H "X-Vault-Token: ${bao_token}" \
+          "${INPUT_BAO_ADDR}/v1/${INPUT_KV_MOUNT}/data/${INPUT_KV_PATH}" \
+          | field "${INPUT_FIELD}")" || true
+        if [ -z "$value" ]; then
+          die "no field ${INPUT_FIELD} at ${INPUT_KV_MOUNT}/${INPUT_KV_PATH}"
+        fi
+
+        echo "::add-mask::${value}"
+        echo "value=${value}" >> "$GITHUB_OUTPUT"
+        echo "read ${INPUT_KV_MOUNT}/${INPUT_KV_PATH}, field ${INPUT_FIELD}"
