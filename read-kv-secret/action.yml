@@ -100,15 +100,29 @@ runs:
         [ -n "$id_token" ] || die "the forge refused an id token"
         echo "::add-mask::${id_token}"
 
+        # THE STATUS IS WRITTEN SEPARATELY so a failure can say whether
+        # the claims were rejected or the server never answered properly.
+        # Without it every empty reply reads as "refused", and one did:
+        # an sbom.yml job failed during a 104-run burst on 2026-12-25 with
+        # claims that matched the binding exactly, and the same dispatch
+        # succeeded immediately afterwards.
         login="$(curl -sS --max-time 30 -X POST \
+          -o /tmp/bao-login.$$ -w '%{http_code}' \
           --data "{\"role\":\"${INPUT_BAO_ROLE}\",\"jwt\":\"${id_token}\"}" \
-          "${INPUT_BAO_ADDR}/v1/auth/jwt/login" || true)"
-        bao_token="$(printf '%s' "$login" | field client_token)" || true
+          "${INPUT_BAO_ADDR}/v1/auth/jwt/login" || echo 000)"
+        bao_token="$(field client_token < "/tmp/bao-login.$$")" || true
+        rm -f "/tmp/bao-login.$$"
         if [ -z "$bao_token" ]; then
           r="${INPUT_BAO_ROLE}"
+          echo "auth/jwt/login answered HTTP ${login}"
           echo "the token presented these claims:"
           show_claims "$id_token"
-          die "OpenBao refused the id token at auth/jwt/login as $r"
+          case "$login" in
+            400|403) h="the claims above do not match role $r" ;;
+            000|5*)  h="OpenBao did not answer; this may be transient" ;;
+            *)       h="unexpected status from OpenBao" ;;
+          esac
+          die "login as $r failed (HTTP ${login}): $h"
         fi
         echo "::add-mask::${bao_token}"
 
