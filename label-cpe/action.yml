@@ -1,53 +1,61 @@
-name: "Label a CycloneDX document with a CPE"
+name: "Identify what a CycloneDX document is about"
 description: >-
-  Write a CPE onto the components one document is about, so Dependency-Track
-  can match them against NVD and JVN.
+  Add the source-package component that a scan of an installed tree does not
+  write, carrying the two identities this estate's vulnerability sources
+  actually match on.
 
-  WHY THIS IS NEEDED AT ALL. Dependency-Track matches a component against
-  NVD and JVN by CPE and against OSV and GitHub by purl, and nothing
-  translates between the two. Measured 2026-12-29: this estate's documents
-  carried 11,253 purls and zero CPEs, so the two largest mirrors on the
-  host - 455,170 NVD rows and 323,800 JVN rows - were being matched against
-  a corpus holding nothing they could match, and both produced no findings
-  whatever was in the portfolio.
+  WHY A SCAN IS NOT ENOUGH. A scanner names what it found; it does not name
+  what the document is about, and both vocabularies that matter key on the
+  latter.
 
-  IT MATTERS MOST FOR C, which has no package manager to give it a purl at
-  all. A Rust or Go or Python package is identified either way; a C package
-  is identified by CPE or not at all.
+  NVD and JVN match by CPE. Measured 2026-12-29: these documents held 11,253
+  purls and zero CPEs, so 455,170 NVD rows and 323,800 JVN rows were matched
+  against a corpus holding nothing they could match, and both reported no
+  findings whatever was in the portfolio.
 
-  NO CPE IS GUESSED. The vendor and product in the template must come from
-  NVD's own dictionary, because a plausible-looking pair that NVD does not
-  use matches exactly as little as no CPE. Query the mirror rather than
-  inventing one: several products carry two or three vendor spellings and
-  only one of them is current.
+  OSV's Ubuntu data keys on the SOURCE package, with no version in the purl
+  and the series codename as its distro. A scan of an installed tree emits
+  the BINARY packages instead, which differ in the name, the arch and the
+  distro - so they match none of it. Checked the same day: OSV holds six
+  CVEs against dropbear in Ubuntu 26.10 that nothing here could reach from
+  what the scan wrote.
+
+  NO CPE IS GUESSED. The vendor and product must come from NVD's own
+  dictionary, because a plausible-looking pair NVD does not use matches
+  exactly as little as no CPE at all. Query the mirror rather than inventing
+  one: most products carry two or three vendor spellings and only one is
+  current.
 
 inputs:
   boms:
     description: >-
-      Directory of CycloneDX documents, each edited in place. Every *.json
-      in it is labelled, which is what lets one step cover a scan loop that
-      wrote one document per series.
+      Directory of CycloneDX documents, each edited in place. Every *.json in
+      it is handled, which is what lets one step cover a scan loop that wrote
+      one document per series.
+
+      THE FILE NAME IS THE SERIES CODENAME, and the action reads it as such,
+      because that is what OSV's distro qualifier holds. A document named
+      source.json is skipped: a source tree has no installed series.
+    required: true
+  package:
+    description: "The source package name."
     required: true
   template-file:
     description: >-
-      File whose first line is the CPE 2.3 string, with %VERSION% where the
-      version belongs. The action substitutes the UPSTREAM version, not the
-      Debian one, because that is what NVD records a vulnerability against.
+      Optional file whose first line is the CPE 2.3 string, with %VERSION%
+      where the version belongs. The action substitutes the UPSTREAM version,
+      not the Debian one, because that is what NVD records against.
 
       A FILE RATHER THAN A VALUE, so the CPE lives in the repository it
-      describes instead of in 52 copies of one workflow.
-    required: true
-  package:
-    description: >-
-      The source package name. Every binary whose name is this or begins
-      with it followed by a hyphen is labelled, because they are built from
-      one upstream tree and the CPE says the same thing about each.
-    required: true
+      describes instead of in 52 copies of one workflow. Absent is the normal
+      case, and the source purl is still worth adding without it.
+    required: false
+    default: ""
 
 runs:
   using: "composite"
   steps:
-    - name: Label every document
+    - name: Identify every document
       shell: bash
       env:
         BOMS: ${{ inputs.boms }}
@@ -55,18 +63,12 @@ runs:
         TEMPLATE_FILE: ${{ inputs.template-file }}
       run: |
         set -eu
-        template="$(head -1 "$TEMPLATE_FILE")"
-        found=0
+        template=""
+        if [ -n "$TEMPLATE_FILE" ] && [ -s "$TEMPLATE_FILE" ]; then
+          template="$(head -1 "$TEMPLATE_FILE")"
+        fi
         for bom in "$BOMS"/*.json; do
           [ -s "$bom" ] || continue
-          found=1
           python3 -I "${{ github.action_path }}/add-cpe.py" \
-            "$bom" "$template" "$PACKAGE"
+            "$bom" "$PACKAGE" "$template"
         done
-        # A DECLARED CPE THAT LABELLED NOTHING IS A FAULT, not a quiet
-        # no-op: it means the package name does not match what the scan
-        # called the component, so the CPE would silently never apply.
-        [ "$found" = 1 ] || {
-          echo "::error::a CPE is declared but $BOMS held no document"
-          exit 1
-        }

@@ -1,12 +1,26 @@
-"""Write a CPE onto the component a CycloneDX document is about.
+"""Give a CycloneDX document an identity its vulnerability sources can match.
 
-Dependency-Track matches a component against NVD and JVN by CPE and against
-OSV and GitHub by purl, and nothing translates between them. This estate's
-documents carry 11,253 purls and, before this ran, zero CPEs - so the two
-largest mirrors on the host, 455,170 NVD rows and 323,800 JVN rows, were
-matched against a corpus holding nothing they could match. For a C project
-the CPE is the only identity that exists at all: there is no package
-manager to give it a purl.
+A scanner names what it found; it does not name what the document is ABOUT,
+and the two vocabularies that matter here key on the latter.
+
+NVD and JVN match by CPE. Measured 2026-12-29, this estate's documents held
+11,253 purls and zero CPEs, so 455,170 NVD rows and 323,800 JVN rows were
+matched against a corpus holding nothing they could match.
+
+OSV's Ubuntu data keys on the SOURCE package, as
+"pkg:deb/ubuntu/<source>?arch=source&distro=<codename>" with no version in
+the purl. A scan of an installed tree emits the BINARY packages instead -
+"pkg:deb/ubuntu/dropbear-bin@<version>?arch=amd64&distro=ubuntu-26.10" -
+which differs in the name, the arch and the distro, so it matches none of
+them. Checked the same day: OSV holds six CVEs against dropbear in Ubuntu
+26.10 that neither vocabulary could reach from what the scan wrote.
+
+So one synthetic component is added per document, standing for the source
+package, carrying both identities at once.
+
+ONE COMPONENT, NOT A LABEL ON EACH BINARY. dropbear ships three binary
+packages from one tree; giving each the same CPE would have Dependency-Track
+report one flaw three times.
 """
 
 from __future__ import annotations
@@ -23,7 +37,8 @@ from pathlib import Path
 # the snapshot and repack suffixes that only a distribution ever adds.
 TRAILERS = re.compile(r"(\+git[0-9].*|\+dfsg.*|\+really.*|\+ds.*|~.*)$")
 
-# argv: the script, the document, the template, the package name.
+# argv: the script, the document, the package name, the CPE template.
+# The template may be empty: the source purl is worth adding on its own.
 ARGUMENTS = 4
 
 
@@ -34,40 +49,67 @@ def upstream_version(version: str) -> str:
     return TRAILERS.sub("", without_revision)
 
 
+def binary_version(components: list[dict], package: str) -> str:
+    """Report the Debian version the binaries of one source were built at."""
+    for component in components:
+        name = component.get("name") or ""
+        if name == package or name.startswith(package + "-"):
+            return component.get("version") or ""
+    return ""
+
+
 def main() -> int:
-    """Label every component the template names, in one document."""
+    """Add the source component one document is about."""
     if len(sys.argv) != ARGUMENTS:
-        sys.stderr.write(
-            "usage: add-cpe.py <bom.json> <cpe-template> <package-name>\n"
-        )
+        sys.stderr.write("usage: add-cpe.py <bom.json> <package> <cpe>\n")
         return 2
 
-    path, template, package = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-    if "%VERSION%" not in template:
-        sys.stderr.write("the template must carry %VERSION%\n")
+    path, package, template = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+    if template and "%VERSION%" not in template:
+        sys.stderr.write("a CPE template must carry %VERSION%\n")
         return 2
+
+    # THE CODENAME IS THE FILE'S NAME. The scan writes one document per
+    # series as boms/<codename>.json, and OSV's distro qualifier is that
+    # codename - so the document says which series it describes without
+    # this action needing to be told once per series.
+    codename = path.stem
+    if codename == "source":
+        sys.stderr.write("  source-tree document: no distro to name\n")
+        return 0
 
     document = json.loads(path.read_text(encoding="utf-8"))
-    labelled = 0
+    components = document.get("components") or []
+    version = binary_version(components, package)
+    if not version:
+        sys.stderr.write(
+            f"  no binary of {package} in {path.name}: nothing to identify\n"
+        )
+        return 0
 
-    # EVERY BINARY OF ONE SOURCE, not just the one named: dropbear ships
-    # dropbear-bin, dropbear-initramfs and more, and each is the same
-    # upstream code. Matching on the name's prefix labels them together,
-    # which is what the CPE says about them anyway.
-    for component in document.get("components") or []:
-        name = component.get("name") or ""
-        if name != package and not name.startswith(package + "-"):
-            continue
-        version = upstream_version(component.get("version") or "")
-        if not version:
-            continue
-        component["cpe"] = template.replace("%VERSION%", version)
-        labelled += 1
-        sys.stderr.write(f"  {name}: {component['cpe']}\n")
+    purl = f"pkg:deb/ubuntu/{package}?arch=source&distro={codename}"
+    source = {
+        "bom-ref": purl,
+        "name": package,
+        "purl": purl,
+        "type": "application",
+        "version": version,
+    }
+    if template:
+        source["cpe"] = template.replace(
+            "%VERSION%", upstream_version(version)
+        )
 
-    if labelled:
-        path.write_text(json.dumps(document, indent=2), encoding="utf-8")
-    sys.stderr.write(f"  labelled {labelled} component(s) in {path.name}\n")
+    # REPLACE RATHER THAN APPEND, so running twice over one document does
+    # not leave two of these.
+    document["components"] = [
+        c for c in components if c.get("purl") != purl
+    ] + [source]
+    path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+    sys.stderr.write(f"  {path.name}: + {purl}\n")
+    if template:
+        sys.stderr.write(f"  {path.name}: + {source['cpe']}\n")
     return 0
 
 
