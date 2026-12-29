@@ -1,0 +1,72 @@
+name: "Label a CycloneDX document with a CPE"
+description: >-
+  Write a CPE onto the components one document is about, so Dependency-Track
+  can match them against NVD and JVN.
+
+  WHY THIS IS NEEDED AT ALL. Dependency-Track matches a component against
+  NVD and JVN by CPE and against OSV and GitHub by purl, and nothing
+  translates between the two. Measured 2026-12-29: this estate's documents
+  carried 11,253 purls and zero CPEs, so the two largest mirrors on the
+  host - 455,170 NVD rows and 323,800 JVN rows - were being matched against
+  a corpus holding nothing they could match, and both produced no findings
+  whatever was in the portfolio.
+
+  IT MATTERS MOST FOR C, which has no package manager to give it a purl at
+  all. A Rust or Go or Python package is identified either way; a C package
+  is identified by CPE or not at all.
+
+  NO CPE IS GUESSED. The vendor and product in the template must come from
+  NVD's own dictionary, because a plausible-looking pair that NVD does not
+  use matches exactly as little as no CPE. Query the mirror rather than
+  inventing one: several products carry two or three vendor spellings and
+  only one of them is current.
+
+inputs:
+  boms:
+    description: >-
+      Directory of CycloneDX documents, each edited in place. Every *.json
+      in it is labelled, which is what lets one step cover a scan loop that
+      wrote one document per series.
+    required: true
+  template-file:
+    description: >-
+      File whose first line is the CPE 2.3 string, with %VERSION% where the
+      version belongs. The action substitutes the UPSTREAM version, not the
+      Debian one, because that is what NVD records a vulnerability against.
+
+      A FILE RATHER THAN A VALUE, so the CPE lives in the repository it
+      describes instead of in 52 copies of one workflow.
+    required: true
+  package:
+    description: >-
+      The source package name. Every binary whose name is this or begins
+      with it followed by a hyphen is labelled, because they are built from
+      one upstream tree and the CPE says the same thing about each.
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Label every document
+      shell: bash
+      env:
+        BOMS: ${{ inputs.boms }}
+        PACKAGE: ${{ inputs.package }}
+        TEMPLATE_FILE: ${{ inputs.template-file }}
+      run: |
+        set -eu
+        template="$(head -1 "$TEMPLATE_FILE")"
+        found=0
+        for bom in "$BOMS"/*.json; do
+          [ -s "$bom" ] || continue
+          found=1
+          python3 -I "${{ github.action_path }}/add-cpe.py" \
+            "$bom" "$template" "$PACKAGE"
+        done
+        # A DECLARED CPE THAT LABELLED NOTHING IS A FAULT, not a quiet
+        # no-op: it means the package name does not match what the scan
+        # called the component, so the CPE would silently never apply.
+        [ "$found" = 1 ] || {
+          echo "::error::a CPE is declared but $BOMS held no document"
+          exit 1
+        }
