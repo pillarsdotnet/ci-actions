@@ -49,11 +49,22 @@ def upstream_version(version: str) -> str:
     return TRAILERS.sub("", without_revision)
 
 
-def binary_version(components: list[dict], package: str) -> str:
-    """Report the Debian version the binaries of one source were built at."""
+def binary_version(components: list[dict]) -> str:
+    """Report the Debian version the binaries in one document were built at.
+
+    ANY DEB COMPONENT WILL DO, and matching the package name will not.
+    Every deb in the document came from the one source package the job
+    built, because the scan unpacks only what it downloaded for that
+    package - so the first one carries the right version.
+
+    Matching on the name was the first attempt and it was wrong: a binary
+    package need not be named after its source. sane-backends ships
+    libsane1, libsane-common, libsane-dev and airsane, not one of which
+    begins with "sane-backends", so the whole document went unidentified
+    while the step reported success.
+    """
     for component in components:
-        name = component.get("name") or ""
-        if name == package or name.startswith(package + "-"):
+        if (component.get("purl") or "").startswith("pkg:deb/"):
             return component.get("version") or ""
     return ""
 
@@ -80,10 +91,10 @@ def main() -> int:
 
     document = json.loads(path.read_text(encoding="utf-8"))
     components = document.get("components") or []
-    version = binary_version(components, package)
+    version = binary_version(components)
     if not version:
         sys.stderr.write(
-            f"  no binary of {package} in {path.name}: nothing to identify\n"
+            f"  no deb in {path.name}: nothing to identify\n"
         )
         return 0
 
